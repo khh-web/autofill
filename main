@@ -1,0 +1,764 @@
+// ==UserScript==
+// @name         SPP AIO Autofill v3.3 (Final)
+// @namespace    http://tampermonkey.net/
+// @version      3.3
+// @description  One toolbar to run 4 steps row-by-row: (1) TP radio by Excel, (2) Ulasan (fetch, pick & save), (3) Intervensi by Excel Subject/Tahun, (4) Usaha dropdown mapping. Dark compact UI. Overwrites existing values.
+// @match        https://moeissppb.moe.gov.my/keputusan/pbd/pbd/*
+// @require      https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js
+// @grant        GM_addStyle
+// @grant        GM_notification
+// @run-at       document-idle
+// ==/UserScript==
+
+/* ------------- READ ME (short) -------------
+   • Toolbar is fixed top-center; click ◀ ▶ to collapse/expand.
+   • Step 1: Upload Name+TP Excel (columns StudentName, TP). Click Start 1.
+   • Step 2: Click ⚙️ to open Ulasan settings; Fetch per kategori; edit lists. Click Start 2.
+   • Step 3: Upload CADANGAN INTERVENSI SPPB.xlsx → choose Subject & Tahun. Click Start 3.
+   • Step 4: Fetch Usaha options → choose Fixed or TP mapping. Click Start 4.
+   • Row-by-Row: “Run All” performs 1→2→3→4 for each student.
+   • Everything saves in localStorage. Overwrites existing.
+-------------------------------------------- */
+
+(function () {
+  'use strict';
+
+  /********************
+   * CONFIG & HELPERS *
+   ********************/
+  const CFG = {
+    z: 999999,
+    delayRow: 900,
+    delayTiny: 120,
+    popupWait: 8000,
+    // localStorage keys (versioned)
+    LS: {
+      STEP1_FILE: 'SPP_v33_S1_FileName',
+      STEP1_COLS: 'SPP_v33_S1_Cols',
+      STEP1_STUD: 'SPP_v33_S1_Students',
+
+      ULS_LISTS: 'SPP_v33_S2_Ulasan_Lists', // {CEMERLANG:[], SEDERHANA:[], LEMAH:[]}
+
+      INT_CFG:    'SPP_v33_S3_Config',       // {subject, tahun, map}
+      INT_FILE:   'SPP_v33_S3_FileName',
+
+      USAH_CFG:   'SPP_v33_S4_Settings',     // {mode:'fixed'|'perTP', fixed:'', map:{1:'...',...}}
+      USAH_OPTS:  'SPP_v33_S4_Options'
+    }
+  };
+
+  const wait = (ms)=> new Promise(r=>setTimeout(r,ms));
+  const qs   = (sel,root=document)=> root.querySelector(sel);
+  const qsa  = (sel,root=document)=> Array.from(root.querySelectorAll(sel));
+  const visible = (el)=> !!(el && el.offsetParent!==null);
+  function clickLikeHuman(doc, el){
+    if(!el) return;
+    const r = el.getBoundingClientRect();
+    const x = r.left + r.width/2, y = r.top + r.height/2;
+    ['mousedown','mouseup','click'].forEach(type=>{
+      el.dispatchEvent(new doc.defaultView.MouseEvent(type,{bubbles:true,button:0,clientX:x,clientY:y}));
+    });
+  }
+  const saveJSON=(k,v)=> localStorage.setItem(k, JSON.stringify(v));
+  const loadJSON=(k,fb=null)=>{try{const v=localStorage.getItem(k);return v?JSON.parse(v):fb;}catch{return fb;}};
+
+  /********
+   * UI  *
+   ********/
+  GM_addStyle(`
+    #spp-aio-bar{position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:${CFG.z};
+      background:#0b1220;color:#e5e7eb;border:1px solid #334155;border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.45);
+      font:12px/1.3 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;min-width:880px}
+    #spp-aio-bar .hd{display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid #1f2937;background:#0f172a;border-radius:12px 12px 0 0}
+    #spp-aio-bar .title{font-weight:700;font-size:13px}
+    #spp-aio-bar .toggle{margin-left:auto;background:#1f2937;color:#fff;border:0;border-radius:8px;padding:4px 8px;cursor:pointer}
+    #spp-aio-bar .body{padding:8px 10px}
+    #spp-aio-bar .grid{display:grid;grid-template-columns: 1fr 1fr; gap:8px}
+    #spp-aio-bar .card{border:1px solid #1f2937;border-radius:10px;padding:8px;background:#0b1220}
+    #spp-aio-bar .row{display:flex;align-items:center;gap:6px;margin:6px 0;flex-wrap:wrap}
+    #spp-aio-bar .k{min-width:92px;opacity:.8}
+    #spp-aio-bar .btn{background:#1f2937;color:#fff;border:0;border-radius:8px;padding:6px 10px;cursor:pointer}
+    #spp-aio-bar .btn.ghost{background:#0b1220;border:1px solid #334155}
+    #spp-aio-bar input[type=file]{border:1px dashed #334155;border-radius:8px;padding:5px;background:#0b1220;color:#e5e7eb}
+    #spp-aio-bar select, #spp-aio-bar input[type=text]{background:#0b1220;color:#e5e7eb;border:1px solid #334155;border-radius:8px;padding:6px}
+    #spp-aio-bar .foot{display:flex;align-items:center;justify-content:space-between;margin-top:6px;border-top:1px solid #1f2937;padding-top:6px}
+    #spp-aio-status{font-size:12px;opacity:.9}
+    #spp-aio-log{max-height:160px;overflow:auto;border:1px solid #1f2937;border-radius:8px;padding:6px}
+    #spp-aio-log .ok{color:#86efac} .warn{color:#fde68a} .bad{color:#fca5a5}
+    .spp-hide .body{display:none}
+    /* Step 2: Ulasan settings modal */
+    #ulasan-settings{position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:${CFG.z+1};
+      width:700px;max-height:70vh;overflow:auto;background:#0b1220;color:#e5e7eb;border:1px solid #334155;border-radius:12px;display:none}
+    #ulasan-settings .hdr{display:flex;justify-content:space-between;padding:10px 12px;border-bottom:1px solid #1f2937;background:#0f172a;border-radius:12px 12px 0 0}
+    #ulasan-settings .tabs{display:flex;gap:6px;padding:10px 12px;border-bottom:1px solid #1f2937}
+    #ulasan-settings .tab{padding:6px 10px;border:1px solid #334155;border-radius:8px;cursor:pointer;background:#0b1220}
+    #ulasan-settings .tab.active{background:#1f2937}
+    #ulasan-settings .pane{display:none;padding:10px 12px}
+    #ulasan-settings .pane.active{display:block}
+    #ulasan-settings .list{border:1px solid #1f2937;border-radius:10px;overflow:hidden}
+    #ulasan-settings .item{display:flex;justify-content:space-between;gap:8px;padding:8px 10px;border-top:1px solid #1f2937}
+    #ulasan-settings .item:first-child{border-top:0}
+    #ulasan-settings .txt{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    #ulasan-settings .del{background:#7f1d1d;color:#fff;border:0;border-radius:6px;padding:4px 8px;cursor:pointer}
+    #ulasan-settings .btn{background:#1f2937;color:#fff;border:0;border-radius:8px;padding:6px 10px;cursor:pointer}
+    #ulasan-settings .foot{display:flex;justify-content:flex-end;gap:8px;padding:10px 12px;border-top:1px solid #1f2937}
+  `);
+
+  // mount toolbar
+  function mountUI(){
+    if(qs('#spp-aio-bar')) return;
+
+    const bar = document.createElement('div');
+    bar.id = 'spp-aio-bar';
+    bar.innerHTML = `
+      <div class="hd">
+        <div class="title">SPP AIO v3.3 — TP · Ulasan · Intervensi · Usaha</div>
+        <button id="spp-aio-collapse" class="toggle">◀</button>
+      </div>
+      <div class="body">
+        <div class="grid">
+          <!-- Step 1 -->
+          <div class="card">
+            <div class="row"><b>Step 1 — TP (Excel)</b></div>
+            <div class="row">
+              <span class="k">Upload:</span>
+              <input id="s1-file" type="file" accept=".xlsx,.xls,.csv">
+              <button id="s1-clear" class="btn ghost">Clear</button>
+            </div>
+            <div class="row">
+              <span class="k">Cols:</span>
+              <input id="s1-col-name" type="text" placeholder="StudentName" style="width:140px">
+              <input id="s1-col-tp"   type="text" placeholder="TP"           style="width:80px">
+            </div>
+            <div class="row">
+              <button id="s1-start" class="btn">Start 1</button>
+            </div>
+          </div>
+
+          <!-- Step 2 -->
+          <div class="card">
+            <div class="row"><b>Step 2 — Ulasan</b></div>
+            <div class="row">
+              <span class="k">Lists:</span>
+              <button id="s2-fetch-c" class="btn">Fetch Cemerlang</button>
+              <button id="s2-fetch-s" class="btn">Fetch Sederhana</button>
+              <button id="s2-fetch-l" class="btn">Fetch Lemah</button>
+              <button id="s2-gear" class="btn ghost" title="Ulasan Settings">⚙️</button>
+            </div>
+            <div class="row">
+              <small>Random pick by TP (1-2=Lemah, 3-4=Sederhana, 5-6=Cemerlang). Overwrite on.</small>
+            </div>
+            <div class="row"><button id="s2-start" class="btn">Start 2</button></div>
+          </div>
+
+          <!-- Step 3 -->
+          <div class="card">
+            <div class="row"><b>Step 3 — Intervensi (Excel)</b></div>
+            <div class="row">
+              <span class="k">Upload:</span>
+              <input id="s3-file" type="file" accept=".xlsx,.xls">
+              <button id="s3-clear" class="btn ghost">Clear</button>
+            </div>
+            <div class="row">
+              <span class="k">Subject:</span>
+              <select id="s3-subj" style="min-width:180px"></select>
+              <span class="k" style="min-width:50px">Tahun:</span>
+              <select id="s3-year">
+                ${[1,2,3,4,5,6].map(n=>`<option value="${n}">${n}</option>`).join('')}
+              </select>
+              <button id="s3-preview" class="btn ghost">Preview</button>
+            </div>
+            <div class="row"><button id="s3-start" class="btn">Start 3</button></div>
+          </div>
+
+          <!-- Step 4 -->
+          <div class="card">
+            <div class="row"><b>Step 4 — Usaha Murid</b></div>
+            <div class="row">
+              <span class="k">Options:</span>
+              <button id="s4-fetch" class="btn">Fetch</button>
+              <select id="s4-mode">
+                <option value="fixed">Fixed</option>
+                <option value="perTP">Per TP</option>
+              </select>
+            </div>
+            <div class="row" id="s4-fixed-wrap">
+              <span class="k">Fixed:</span>
+              <select id="s4-fixed" style="min-width:160px"></select>
+            </div>
+            <div class="row" id="s4-map-wrap" style="display:none">
+              <span class="k">Map:</span>
+              <div id="s4-map" style="display:flex;gap:6px;flex-wrap:wrap"></div>
+            </div>
+            <div class="row"><button id="s4-start" class="btn">Start 4</button></div>
+          </div>
+        </div>
+
+        <div class="foot">
+          <div>
+            <button id="run-all" class="btn">▶ Run All (1→2→3→4)</button>
+          </div>
+          <div id="spp-aio-status">Ready.</div>
+        </div>
+        <div id="spp-aio-log" style="margin-top:6px"></div>
+      </div>
+    `;
+    document.body.appendChild(bar);
+
+    // collapse
+    qs('#spp-aio-collapse').onclick = ()=>{
+      bar.classList.toggle('spp-hide');
+      qs('#spp-aio-collapse').textContent = bar.classList.contains('spp-hide') ? '▶' : '◀';
+    };
+
+    // Ulasan settings modal (Step 2)
+    const u = document.createElement('div');
+    u.id='ulasan-settings';
+    u.innerHTML = `
+      <div class="hdr"><div><b>Ulasan Settings</b></div><div><button id="uls-close" class="btn">✕ Close</button></div></div>
+      <div class="tabs">
+        <div class="tab active" data-k="CEMERLANG">Cemerlang</div>
+        <div class="tab" data-k="SEDERHANA">Sederhana</div>
+        <div class="tab" data-k="LEMAH">Lemah</div>
+      </div>
+      ${['CEMERLANG','SEDERHANA','LEMAH'].map(k=>`
+        <div class="pane ${k==='CEMERLANG'?'active':''}" data-pane="${k}">
+          <div class="row">
+            <button class="btn" data-fetch="${k}">Fetch from page</button>
+            <button class="btn" data-clear="${k}">Clear</button>
+          </div>
+          <div class="list" data-list="${k}"><div class="item"><div class="txt" style="opacity:.7">(empty)</div></div></div>
+        </div>
+      `).join('')}
+      <div class="foot">
+        <button id="uls-export" class="btn">Export JSON</button>
+        <button id="uls-import" class="btn">Import JSON</button>
+      </div>`;
+    document.body.appendChild(u);
+    wireUlasanSettings();
+  }
+  mountUI();
+
+  const status = (t)=> qs('#spp-aio-status').textContent = t;
+  const log = (html, cls='')=>{
+    const box = qs('#spp-aio-log');
+    const line = document.createElement('div');
+    line.innerHTML = html;
+    if(cls) line.classList.add(cls);
+    box.prepend(line);
+  };
+
+  /*******************
+   * COMMON DOM bits *
+   *******************/
+  const rows = ()=> qsa('tr.w-table__row');
+  const rowName = (row)=> (qs('td[data-label="Nama"] div, td[data-label="Nama"]', row)?.textContent||'').trim();
+
+  function rowTP(row){
+    const on = qs('.w-radio.w-radio--checked .w-radio__label', row);
+    if(on){ const m=on.textContent.match(/TP\s*([1-6])/i); if(m) return +m[1]; }
+    for(const r of qsa('input[type="radio"]', row)){
+      const checked = r.checked || r.getAttribute('aria-checked')==='true';
+      if(checked){
+        const lbl = qs(`label[for="${r.id}"]`, row);
+        const m = (lbl?.textContent||'').match(/TP\s*([1-6])/i);
+        if(m) return +m[1];
+      }
+    }
+    return null;
+  }
+
+  /***************
+   * STEP 1 - TP *
+   ***************/
+  let S1_students = loadJSON(CFG.LS.STEP1_STUD, []);
+  const S1_cols = loadJSON(CFG.LS.STEP1_COLS, {name:'StudentName', tp:'TP'});
+
+  // fill UI
+  qs('#s1-col-name').value = S1_cols.name;
+  qs('#s1-col-tp').value   = S1_cols.tp;
+
+  qs('#s1-col-name').oninput = qs('#s1-col-tp').oninput = ()=>{
+    saveJSON(CFG.LS.STEP1_COLS, {name:qs('#s1-col-name').value.trim(), tp:qs('#s1-col-tp').value.trim()});
+  };
+
+  qs('#s1-file').onchange = async e=>{
+    const f=e.target.files[0]; if(!f) return;
+    status('Reading TP Excel…');
+    const data = await fileToWorkbook(f);
+    const sheet = data.Sheets[data.SheetNames[0]];
+    const rows = XLSX.utils.sheet_to_json(sheet);
+    const nameCol = qs('#s1-col-name').value.trim() || 'StudentName';
+    const tpCol   = qs('#s1-col-tp').value.trim()   || 'TP';
+    S1_students = rows.map(r=>({name:String(r[nameCol]||'').trim(), tp: +r[tpCol]||null}))
+                      .filter(s=>s.name && s.tp>=1 && s.tp<=6);
+    saveJSON(CFG.LS.STEP1_STUD, S1_students);
+    saveJSON(CFG.LS.STEP1_FILE, f.name);
+    status(`Loaded ${S1_students.length} students for TP.`);
+    log(`S1: loaded <b>${S1_students.length}</b> students`, 'ok');
+  };
+  qs('#s1-clear').onclick = ()=>{
+    S1_students = [];
+    saveJSON(CFG.LS.STEP1_STUD, []);
+    status('S1 cleared.');
+  };
+
+  async function runStep1_forRow(row){
+    const name = rowName(row);
+    const stu  = S1_students.find(s=> norm(s.name)===norm(name));
+    if(!stu){ log(`S1: ${name} — <span class="warn">not in Excel</span>`, 'warn'); return; }
+    const want = 'TP'+stu.tp;
+    const labels = qsa('.w-radio__label', row);
+    const tgt = labels.find(l=> (l.textContent||'').trim()===want);
+    if(!tgt){ log(`S1: ${name} — <span class="bad">TP label ${want} not found</span>`, 'bad'); return; }
+    const id = tgt.getAttribute('for');
+    const radio = id ? qs('#'+id, row) : null;
+    if(!radio){ log(`S1: ${name} — <span class="bad">radio not found</span>`, 'bad'); return; }
+    clickLikeHuman(document, radio);
+    radio.dispatchEvent(new Event('change', {bubbles:true}));
+    log(`S1: ${name} → <b>${want}</b>`, 'ok');
+  }
+
+  /*****************
+   * STEP 2 - ULASAN
+   *****************/
+  let ULASAN = loadJSON(CFG.LS.ULS_LISTS, {CEMERLANG:[], SEDERHANA:[], LEMAH:[]});
+
+  qs('#s2-gear').onclick = ()=> showUlasanSettings(true);
+  qs('#s2-fetch-c').onclick = ()=> fetchUlasanFromPage('CEMERLANG');
+  qs('#s2-fetch-s').onclick = ()=> fetchUlasanFromPage('SEDERHANA');
+  qs('#s2-fetch-l').onclick = ()=> fetchUlasanFromPage('LEMAH');
+
+  function showUlasanSettings(show){
+    const el=qs('#ulasan-settings');
+    if(!el) return;
+    el.style.display = show?'block':'none';
+    if(show) ['CEMERLANG','SEDERHANA','LEMAH'].forEach(renderUlasanList);
+  }
+  function wireUlasanSettings(){
+    const root=qs('#ulasan-settings');
+    if(!root) return;
+    qs('#uls-close', root).onclick=()=> showUlasanSettings(false);
+    root.querySelectorAll('.tab').forEach(t=> t.onclick=()=>{
+      root.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));
+      t.classList.add('active');
+      const k=t.dataset.k;
+      root.querySelectorAll('.pane').forEach(p=>p.classList.remove('active'));
+      qs(`.pane[data-pane="${k}"]`,root)?.classList.add('active');
+    });
+    root.querySelectorAll('button[data-fetch]').forEach(b=> b.onclick=()=> fetchUlasanFromPage(b.dataset.fetch));
+    root.querySelectorAll('button[data-clear]').forEach(b=> b.onclick=()=>{
+      ULASAN[b.dataset.clear]=[];
+      saveJSON(CFG.LS.ULS_LISTS, ULASAN);
+      renderUlasanList(b.dataset.clear);
+    });
+    qs('#uls-export',root).onclick=()=>{
+      const blob=new Blob([JSON.stringify(ULASAN,null,2)],{type:'application/json'});
+      const url=URL.createObjectURL(blob); const a=document.createElement('a');
+      a.href=url; a.download='ULASAN_LISTS.json'; a.click(); URL.revokeObjectURL(url);
+    };
+    qs('#uls-import',root).onclick=()=>{
+      const inp=document.createElement('input'); inp.type='file'; inp.accept='application/json';
+      inp.onchange=async()=>{ const f=inp.files?.[0]; if(!f)return;
+        try{ const data=JSON.parse(await f.text());
+             ['CEMERLANG','SEDERHANA','LEMAH'].forEach(k=>{ if(!Array.isArray(data[k])) data[k]=[]; });
+             ULASAN=data; saveJSON(CFG.LS.ULS_LISTS, ULASAN); ['CEMERLANG','SEDERHANA','LEMAH'].forEach(renderUlasanList);
+        }catch(e){ alert('Import failed: '+e.message); }
+      }; inp.click();
+    };
+  }
+  function renderUlasanList(k){
+    const box=qs(`.list[data-list="${k}"]`);
+    if(!box) return;
+    const items=ULASAN[k]||[];
+    if(!items.length){ box.innerHTML=`<div class="item"><div class="txt" style="opacity:.7">(empty)</div></div>`; return; }
+    box.innerHTML = items.map((t,i)=>`
+      <div class="item">
+        <div class="txt" title="${esc(t)}">${esc(t)}</div>
+        <button class="del" data-k="${k}" data-i="${i}">🗑️</button>
+      </div>`).join('');
+    box.querySelectorAll('.del').forEach(btn=>{
+      btn.onclick=()=>{
+        ULASAN[btn.dataset.k].splice(+btn.dataset.i,1);
+        saveJSON(CFG.LS.ULS_LISTS, ULASAN);
+        renderUlasanList(btn.dataset.k);
+      };
+    });
+  }
+
+  // Open Ulasan popup (pencil) inside row
+  async function openUlasanDialog(row){
+    const icon = qs('td[data-label="Ulasan Guru"] i.fa-pencil-square-o', row);
+    if(!icon) return null;
+    clickLikeHuman(document, icon);
+    const t0=performance.now();
+    while(performance.now()-t0<CFG.popupWait){
+      const dlg = qs('.w-overlay.w-dialog .w-card.w-dialog__content');
+      if(dlg && visible(dlg)) return dlg;
+      await wait(120);
+    }
+    return null;
+  }
+
+  // Choose kategori radio inside dialog
+  async function chooseUlasanKategori(dlg, kategori){
+    // labels contain div text CEMERLANG/SEDERHANA/LEMAH
+    const labels = qsa('.w-radios .w-radio__label', dlg);
+    const targetLabel = labels.find(l=> (l.textContent||'').trim().toUpperCase()===kategori);
+    if(!targetLabel) throw new Error('Kategori radio not found: '+kategori);
+    const id = targetLabel.getAttribute('for');
+    const radio = id ? qs('#'+id, dlg) : null;
+    if(!radio) throw new Error('Kategori input not found');
+    clickLikeHuman(document, targetLabel);
+    radio.setAttribute('aria-checked','true');
+    await wait(120);
+    return true;
+  }
+
+  // Fill textarea
+  async function fillUlasanTextarea(dlg, text){
+    const ta = qs('textarea.w-textarea__textarea', dlg);
+    if(!ta) throw new Error('Textarea not found');
+    ta.focus(); ta.value = text;
+    ['input','change'].forEach(e=> ta.dispatchEvent(new Event(e,{bubbles:true})));
+    await wait(120);
+    return ta;
+  }
+
+  // Click Simpan inside THIS popup only
+  async function clickUlasanSimpan(dlg){
+    const actions = qs('.w-card__actions', dlg);
+    if(!actions) throw new Error('Popup actions not found');
+    const saveBtn = qsa('button.w-button', actions).find(b=> /simpan/i.test(b.textContent||'') && visible(b));
+    if(!saveBtn) throw new Error('Popup Simpan not found');
+    saveBtn.scrollIntoView({behavior:'smooth',block:'center'});
+    await wait(120);
+    clickLikeHuman(saveBtn.ownerDocument, saveBtn);
+    await wait(250);
+    return true;
+  }
+
+  // Fetch Ulasan list (opens folder icon list for current kategori)
+  async function fetchUlasanFromPage(kategori){
+    status(`Step 2: fetching ${kategori}… (uses first row)`);
+    const row = rows()[0];
+    if(!row){ alert('No rows found.'); return; }
+    const dlg = await openUlasanDialog(row);
+    if(!dlg){ alert('Could not open Ulasan dialog.'); return; }
+    try{
+      await chooseUlasanKategori(dlg, kategori);
+      // click folder icon to open list
+      const folder = qs('label i.fa-folder-open', dlg)?.closest('label');
+      const icon = qs('label i.fa-folder-open', dlg);
+      if(icon) clickLikeHuman(document, icon);
+      // scrape list dialog
+      const t0=performance.now(); let listDlg=null;
+      while(performance.now()-t0<CFG.popupWait){
+        listDlg = qs('.w-menu, .w-list[role="listbox"], .w-dialog__content .w-list');
+        if(listDlg && visible(listDlg)) break;
+        await wait(120);
+      }
+      let items=[];
+      if(listDlg){
+        items = qsa('[role="option"], .w-list__item-label, .w-table .w-table__cell:nth-child(2)', listDlg)
+                  .map(n=> (n.textContent||'').trim()).filter(Boolean);
+      }
+      // Fallback older modal (table)
+      if(!items.length){
+        items = qsa('.w-table .w-table__cell:nth-child(2)').map(n=> (n.textContent||'').trim()).filter(Boolean);
+      }
+      if(items.length){
+        ULASAN[kategori] = Array.from(new Set(items));
+        saveJSON(CFG.LS.ULS_LISTS, ULASAN);
+        log(`S2: fetched <b>${items.length}</b> for ${kategori}`, 'ok');
+      }else{
+        log(`S2: <span class="warn">no items scraped for ${kategori}</span>`, 'warn');
+      }
+    }catch(e){
+      log(`S2: fetch error — ${e.message}`, 'bad');
+    }finally{
+      // close dialog (Tutup)
+      const tutup = qsa('button.w-button', dlg).find(b=>/tutup/i.test(b.textContent||''));
+      if(tutup){ clickLikeHuman(tutup.ownerDocument, tutup); await wait(200); }
+    }
+  }
+
+  function ulasanByTP(tp){
+    const key = (tp<=2)?'LEMAH':(tp<=4)?'SEDERHANA':'CEMERLANG';
+    const list = ULASAN[key]||[];
+    if(!list.length) return {key, text:null};
+    const pick = list[Math.floor(Math.random()*list.length)];
+    return {key, text:pick};
+  }
+
+  async function runStep2_forRow(row){
+    const name = rowName(row);
+    const tp = rowTP(row);
+    if(!tp){ log(`S2: ${name} — <span class="warn">no TP</span>`,'warn'); return; }
+    const {key, text} = ulasanByTP(tp);
+    if(!text){ log(`S2: ${name} — <span class="warn">no Ulasan for ${key}</span>`, 'warn'); return; }
+
+    const dlg = await openUlasanDialog(row);
+    if(!dlg){ log(`S2: ${name} — <span class="bad">popup not found</span>`,'bad'); return; }
+
+    try{
+      await chooseUlasanKategori(dlg, key);
+      const ta = await fillUlasanTextarea(dlg, text);
+      await clickUlasanSimpan(dlg);
+      log(`S2: ${name} → <b>${key}</b>`, 'ok');
+    }catch(e){
+      log(`S2: ${name} — <span class="bad">${e.message}</span>`, 'bad');
+    }
+  }
+
+  /************************
+   * STEP 3 - INTERVENSI  *
+   ************************/
+  let S3_wb = null; // workbook as {SheetNames, Sheets}
+  let S3_cfg = loadJSON(CFG.LS.INT_CFG, {subject:'', tahun:1, map:{}});
+  if(S3_cfg.subject) fillS3Selectors();
+
+  qs('#s3-file').onchange = async e=>{
+    const f=e.target.files[0]; if(!f) return;
+    status('Reading Intervensi Excel…');
+    S3_wb = await fileToWorkbook(f);
+    const names = S3_wb.SheetNames;
+    const sel = qs('#s3-subj'); sel.innerHTML = names.map(n=>`<option>${esc(n)}</option>`).join('');
+    S3_cfg.subject = names[0]||''; S3_cfg.map={}; saveJSON(CFG.LS.INT_CFG, S3_cfg);
+    saveJSON(CFG.LS.INT_FILE, f.name);
+    status(`Loaded ${names.length} subjects.`);
+  };
+  qs('#s3-clear').onclick=()=>{
+    S3_wb=null; S3_cfg={subject:'', tahun:1, map:{}}; saveJSON(CFG.LS.INT_CFG, S3_cfg);
+    qs('#s3-subj').innerHTML=''; status('S3 cleared.');
+  };
+  qs('#s3-subj').onchange=()=>{ S3_cfg.subject = qs('#s3-subj').value; saveJSON(CFG.LS.INT_CFG, S3_cfg); };
+  qs('#s3-year').onchange=()=>{ S3_cfg.tahun   = +qs('#s3-year').value; saveJSON(CFG.LS.INT_CFG, S3_cfg); };
+  qs('#s3-preview').onclick=()=>{
+    if(!S3_wb){ alert('Upload Intervensi Excel first'); return;}
+    S3_cfg.map = buildIntervensiMap(S3_wb, S3_cfg.subject, S3_cfg.tahun);
+    saveJSON(CFG.LS.INT_CFG, S3_cfg);
+    const out = [1,2,3,4,5,6].map(tp=>`TP${tp}: ${(S3_cfg.map[tp]||'-')}`).join('\n');
+    alert(out);
+  };
+
+  function fillS3Selectors(){
+    // restore dropdowns if workbook present
+    if(S3_wb){
+      const sel=qs('#s3-subj'); sel.innerHTML = S3_wb.SheetNames.map(n=>`<option ${n===S3_cfg.subject?'selected':''}>${esc(n)}</option>`).join('');
+    }
+    qs('#s3-year').value = S3_cfg.tahun||1;
+  }
+
+  function buildIntervensiMap(wb, subject, tahun){
+    const sh = wb?.Sheets?.[subject];
+    if(!sh) return {};
+    const rows = XLSX.utils.sheet_to_json(sh, {header:1, defval:''});
+    const map={}, T=''+tahun;
+    let curTahun=null;
+    rows.forEach(r=>{
+      const c0=String(r[0]||'').trim(); // TAHUN (merged)
+      const c1=String(r[1]||'').trim(); // TPi
+      const c2=String(r[2]||'').trim(); // text
+      if(c0) curTahun = c0;
+      if(curTahun==T && /^TP\s*([1-6])$/i.test(c1)){
+        const n = parseInt(c1.replace(/[^0-9]/g,''),10);
+        if(n>=1 && n<=6) map[n]=c2;
+      }
+    });
+    return map;
+  }
+
+  async function openIntervensiDialog(row){
+    const icon = qs('td[data-label="Intervensi"] i.fa-pencil-square-o', row);
+    if(!icon) return null;
+    clickLikeHuman(document, icon);
+    const t0=performance.now();
+    while(performance.now()-t0<CFG.popupWait){
+      const dlg = qs('.w-overlay.w-dialog .w-card.w-dialog__content');
+      if(dlg && visible(dlg)) return dlg;
+      await wait(120);
+    }
+    return null;
+  }
+  async function fillIntervensi(dlg, text){
+    const ta = qs('textarea.w-textarea__textarea', dlg);
+    if(!ta) throw new Error('Textarea not found');
+    ta.focus(); ta.value=text;
+    ['input','change'].forEach(e=> ta.dispatchEvent(new Event(e,{bubbles:true})));
+    await wait(120);
+    // click Simpan inside this popup
+    const actions = qs('.w-card__actions', dlg);
+    const saveBtn = qsa('button.w-button', actions).find(b=>/simpan/i.test(b.textContent||'') && visible(b));
+    if(!saveBtn) throw new Error('Simpan not found');
+    clickLikeHuman(saveBtn.ownerDocument, saveBtn);
+    await wait(250);
+  }
+  async function runStep3_forRow(row){
+    const name=rowName(row);
+    const tp=rowTP(row);
+    if(!tp){ log(`S3: ${name} — <span class="warn">no TP</span>`, 'warn'); return; }
+    if(!S3_wb && !S3_cfg.map){ log(`S3: ${name} — <span class="warn">upload Excel first</span>`, 'warn'); return; }
+
+    if(!S3_cfg.map || !Object.keys(S3_cfg.map).length){
+      S3_cfg.map = buildIntervensiMap(S3_wb, S3_cfg.subject, S3_cfg.tahun);
+      saveJSON(CFG.LS.INT_CFG, S3_cfg);
+    }
+    const text=S3_cfg.map[tp];
+    if(!text){ log(`S3: ${name} — <span class="warn">no mapping for TP${tp}</span>`, 'warn'); return; }
+
+    const dlg = await openIntervensiDialog(row);
+    if(!dlg){ log(`S3: ${name} — <span class="bad">popup not found</span>`,'bad'); return; }
+    try{ await fillIntervensi(dlg, text); log(`S3: ${name} → saved`, 'ok'); }
+    catch(e){ log(`S3: ${name} — <span class="bad">${e.message}</span>`, 'bad'); }
+  }
+
+  /**********************
+   * STEP 4 - USAHA     *
+   **********************/
+  let S4_opts = loadJSON(CFG.LS.USAH_OPTS, []);  // list of option texts
+  let S4_cfg  = loadJSON(CFG.LS.USAH_CFG, {mode:'fixed', fixed:'', map:{}});
+
+  // UI fill
+  qs('#s4-mode').value = S4_cfg.mode||'fixed';
+  applyS4Mode();
+  renderS4Fixed();
+  renderS4Map();
+
+  qs('#s4-mode').onchange=()=>{ S4_cfg.mode=qs('#s4-mode').value; saveJSON(CFG.LS.USAH_CFG,S4_cfg); applyS4Mode(); };
+
+  qs('#s4-fetch').onclick = async ()=>{
+    const row=rows()[0]; if(!row){alert('No rows');return;}
+    const cell = qs('td[data-label="Usaha Murid"]', row);
+    const wrap = qs('.w-select__selection-wrap[role="button"]', cell);
+    if(!wrap){ alert('Dropdown not found'); return;}
+    const menu = await openDropdown(wrap);
+    if(!menu){ alert('Could not open menu'); return;}
+    const opts = readMenuOptions(menu);
+    if(!opts.length){ alert('No options'); return;}
+    S4_opts = opts; saveJSON(CFG.LS.USAH_OPTS, S4_opts);
+    renderS4Fixed(); renderS4Map();
+    document.body.click(); // close
+    status(`S4: found ${S4_opts.length} options`);
+  };
+
+  function applyS4Mode(){
+    qs('#s4-map-wrap').style.display = (qs('#s4-mode').value==='perTP')?'':'none';
+    qs('#s4-fixed-wrap').style.display= (qs('#s4-mode').value==='fixed')?'':'none';
+  }
+  function renderS4Fixed(){
+    const sel=qs('#s4-fixed'); sel.innerHTML = [''].concat(S4_opts).map(t=>`<option ${t===S4_cfg.fixed?'selected':''}>${esc(t)}</option>`).join('');
+    sel.onchange=()=>{ S4_cfg.fixed=sel.value; saveJSON(CFG.LS.USAH_CFG,S4_cfg); };
+  }
+  function renderS4Map(){
+    const box=qs('#s4-map'); box.innerHTML='';
+    for(let tp=1;tp<=6;tp++){
+      const w=document.createElement('div');
+      w.innerHTML = `
+        <label style="opacity:.8">TP${tp}</label>
+        <select data-tp="${tp}" style="min-width:140px">${[''].concat(S4_opts).map(t=>`<option ${t===(S4_cfg.map?.[tp]||'')?'selected':''}>${esc(t)}</option>`).join('')}</select>
+      `;
+      box.appendChild(w);
+    }
+    box.querySelectorAll('select').forEach(sel=>{
+      sel.onchange=()=>{ const tp=+sel.dataset.tp; if(!S4_cfg.map) S4_cfg.map={}; S4_cfg.map[tp]=sel.value; saveJSON(CFG.LS.USAH_CFG,S4_cfg); };
+    });
+  }
+
+  function decideUsaha(tp){
+    if(S4_cfg.mode==='fixed') return S4_cfg.fixed||null;
+    if(tp && S4_cfg.map?.[tp]) return S4_cfg.map[tp];
+    return null;
+  }
+
+  async function runStep4_forRow(row){
+    const name=rowName(row); const tp=rowTP(row);
+    const cell = qs('td[data-label="Usaha Murid"]', row);
+    const wrap = qs('.w-select__selection-wrap[role="button"]', cell);
+    if(!wrap){ log(`S4: ${name} — <span class="bad">dropdown not found</span>`, 'bad'); return; }
+    const wanted = decideUsaha(tp);
+    if(!wanted){ log(`S4: ${name} — <span class="warn">no target</span>`, 'warn'); return; }
+
+    const menu = await openDropdown(wrap);
+    if(!menu){ log(`S4: ${name} — <span class="bad">menu not visible</span>`, 'bad'); return; }
+    const ok = await pickOption(menu, wanted);
+    document.body.click();
+    if(ok){ log(`S4: ${name} → <b>${wanted}</b>`, 'ok'); }
+    else { log(`S4: ${name} — <span class="bad">option not found</span>`, 'bad'); }
+  }
+
+  // dropdown helpers
+  async function openDropdown(wrap){
+    wrap.scrollIntoView({behavior:'smooth',block:'center'}); await wait(80);
+    clickLikeHuman(document, wrap);
+    const id = wrap.getAttribute('aria-owns');
+    const t0=performance.now();
+    while(performance.now()-t0<CFG.popupWait){
+      const m = (id?document.getElementById(id):null) || qs('[role="listbox"]');
+      if(m && visible(m)) return m;
+      await wait(100);
+    }
+    return null;
+  }
+  function readMenuOptions(menu){
+    const seen=new Set();
+    return qsa('[role="option"], .w-list__item-label, li, button, .w-table__cell', menu)
+      .map(n=> (n.textContent||'').trim())
+      .filter(t=> t && !seen.has(t) && seen.add(t));
+  }
+  async function pickOption(menu, text){
+    // try exact
+    const item = qsa('[role="option"], .w-list__item-label, li, button, .w-table__cell', menu)
+      .find(n=> (n.textContent||'').trim()===text);
+    if(item){ item.scrollIntoView({behavior:'smooth',block:'center'}); await wait(60); clickLikeHuman(document, item); await wait(120); return true; }
+    // try case-insensitive
+    const item2 = qsa('[role="option"], .w-list__item-label', menu)
+      .find(n=> (n.textContent||'').trim().toLowerCase()===text.toLowerCase());
+    if(item2){ clickLikeHuman(document, item2); await wait(120); return true; }
+    return false;
+  }
+
+  /*******************
+   * RUNNERS & WIRING
+   *******************/
+  qs('#s1-start').onclick = async()=>{ await runRows(async r=>{ await runStep1_forRow(r); }); };
+  qs('#s2-start').onclick = async()=>{ await runRows(async r=>{ await runStep2_forRow(r); }); };
+  qs('#s3-start').onclick = async()=>{ await runRows(async r=>{ await runStep3_forRow(r); }); };
+  qs('#s4-start').onclick = async()=>{ await runRows(async r=>{ await runStep4_forRow(r); }); };
+
+  qs('#run-all').onclick = async()=>{
+    await runRows(async r=>{
+      await runStep1_forRow(r);
+      await wait(200);
+      await runStep2_forRow(r);
+      await wait(200);
+      await runStep3_forRow(r);
+      await wait(200);
+      await runStep4_forRow(r);
+    });
+  };
+
+  async function runRows(fn){
+    const list = rows();
+    status(`Processing ${list.length} rows…`);
+    for(const row of list){
+      const name=rowName(row);
+      log(`▶ ${name}`);
+      try{ await fn(row); }catch(e){ log(`ERR: ${e.message}`,'bad'); }
+      await wait(CFG.delayRow);
+    }
+    status('Done.');
+    try{ GM_notification?.({title:'SPP AIO', text:'Completed', timeout:2500}); }catch{}
+  }
+
+  /***************
+   * UTILITIES   *
+   ***************/
+  function norm(s){ return String(s||'').trim().replace(/\s+/g,' ').toLowerCase(); }
+  function esc(s){ return String(s||'').replace(/[&<>"']/g, m=>({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[m])); }
+  async function fileToWorkbook(file){
+    const buf = await file.arrayBuffer();
+    return XLSX.read(new Uint8Array(buf), {type:'array'});
+  }
+
+})();
